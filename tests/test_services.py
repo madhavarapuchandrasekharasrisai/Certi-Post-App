@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import fitz
 import httpx
-from openai import APIStatusError, AuthenticationError, NotFoundError, RateLimitError
+from openai import APIStatusError, AuthenticationError, BadRequestError, NotFoundError, RateLimitError
 from streamlit.testing.v1 import AppTest
 
 APP_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -66,12 +66,28 @@ class TestServices(unittest.TestCase):
             require_vision=False,
         )
         self.assertNotIn("mistralai/mixtral-8x7b-instruct", text_candidates)
-        self.assertEqual(text_candidates[0], "google/gemma-4-31b-it:free")
+        self.assertEqual(text_candidates[0], "google/gemma-4-26b-a4b-it:free")
         self.assertIn("mistralai/mistral-small-3.2-24b-instruct", text_candidates)
 
         vision_candidates = services.get_candidate_models(require_vision=True)
         self.assertTrue(all("nemotron-3.5-lightning" not in m for m in vision_candidates))
-        self.assertIn("google/gemma-4-31b-it:free", vision_candidates)
+        self.assertIn("google/gemma-4-26b-a4b-it:free", vision_candidates)
+
+    def test_generate_ai_content_retries_without_effort_none_if_reasoning_mandatory(self):
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = [
+            BadRequestError("Reasoning is mandatory for this endpoint", response=_http_response(400), body=None),
+            _make_response("Fast post!"),
+        ]
+        text, used = services.generate_ai_content(
+            client=mock_client,
+            messages=[{"role": "user", "content": "hi"}],
+            candidate_models=["m1:free"],
+            allow_dynamic_fallback=False,
+        )
+        self.assertEqual(text, "Fast post!")
+        self.assertEqual(used, "m1:free")
+        self.assertEqual(mock_client.chat.completions.create.call_count, 2)
 
     def test_generate_ai_content_falls_back_on_404_429_and_empty_response(self):
         mock_client = MagicMock()
@@ -217,10 +233,14 @@ class TestStreamlitAppSmoke(unittest.TestCase):
         self.assertEqual(len(at.exception), 0, f"Unexpected exceptions on GitHub page: {at.exception}")
         self.assertEqual(at.session_state["page"], "GitHub Read Me")
 
-        # Verify centered button CSS and loading button styles exist
+        # Verify centered button CSS, loading button styles, and removal of custom model/key inputs
         html_blobs = "\n".join(m.value for m in at.markdown)
         self.assertIn("certipost-loading-btn", html_blobs)
         self.assertIn("justify-content: center", html_blobs)
+        input_labels = [ti.label for ti in at.text_input]
+        self.assertFalse(any("Custom OpenRouter Model ID" in lbl for lbl in input_labels))
+        self.assertFalse(any("Override OpenRouter API Key" in lbl for lbl in input_labels))
+        self.assertTrue(any("Custom Model ID" not in opt for opt in at.selectbox[0].options))
 
     def test_github_upload_flow_and_buttons(self):
         at = AppTest.from_file(str(APP_ROOT / "main.py"), default_timeout=15)
@@ -230,13 +250,11 @@ class TestStreamlitAppSmoke(unittest.TestCase):
 
         with patch(
             "services.generate_ai_content",
-            return_value=("# My Sample README\n\nGenerated cleanly.", "google/gemma-4-31b-it:free"),
+            return_value=("# My Sample README\n\nGenerated cleanly.", "google/gemma-4-26b-a4b-it:free"),
         ):
-            at.session_state["custom_api_key"] = "sk-or-test-key-123456"
-            # Simulate already decoded/generated state or verify UI action buttons render cleanly
             at.session_state["last_github_digest"] = "abc12345"
             at.session_state["readme_text"] = "# Sample Project\n\nOverview text"
-            at.session_state["readme_model"] = "google/gemma-4-31b-it:free"
+            at.session_state["readme_model"] = "google/gemma-4-26b-a4b-it:free"
             at.run()
             self.assertEqual(len(at.exception), 0)
 

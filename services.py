@@ -32,48 +32,52 @@ RETIRED_MODELS = frozenset({
     "mistralai/mixtral-8x22b-instruct",
 })
 
-# Ordered by quality, availability, and zero-cost resilience first,
-# followed by low-cost official Mistral replacements if credits exist
-# or if the OpenRouter account disables free data-logging endpoints.
+# Ordered for lowest latency + reliable quality on free tier first,
+# with low-cost Mistral fallbacks only if account credits are present.
 DEFAULT_TEXT_MODELS: tuple[str, ...] = (
-    "google/gemma-4-31b-it:free",
     "google/gemma-4-26b-a4b-it:free",
     "nvidia/nemotron-3.5-lightning:free",
+    "liquid/lfm-3-1.7b:free",
+    "google/gemma-4-31b-it:free",
     "openrouter/free",
-    "mistralai/mistral-small-3.2-24b-instruct",
     "mistralai/mistral-5-nano",
+    "mistralai/mistral-small-3.2-24b-instruct",
     "mistralai/mistral-nemo",
 )
 
 DEFAULT_VISION_MODELS: tuple[str, ...] = (
-    "google/gemma-4-31b-it:free",
     "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
     "openrouter/free",
-    "mistralai/mistral-small-3.2-24b-instruct",
     "mistralai/mistral-5-nano",
+    "mistralai/mistral-small-3.2-24b-instruct",
 )
 
+DEFAULT_MODEL_PRESET = "⚡ Smart Auto (Fastest & Best)"
+
 MODEL_PRESETS: dict[str, tuple[str, ...]] = {
-    "Auto (Free + Mistral Fallback)": DEFAULT_TEXT_MODELS,
-    "Google Gemma 4 31B (Free)": (
+    "⚡ Smart Auto (Fastest & Best)": DEFAULT_TEXT_MODELS,
+    "🚀 Ultra-Fast (Low Latency)": (
+        "nvidia/nemotron-3.5-lightning:free",
+        "liquid/lfm-3-1.7b:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "openrouter/free",
+    ),
+    "✨ Balanced (Gemma 4 26B)": (
+        "google/gemma-4-26b-a4b-it:free",
+        "google/gemma-4-31b-it:free",
+        "openrouter/free",
+    ),
+    "🧠 High Detail (Gemma 4 31B)": (
         "google/gemma-4-31b-it:free",
         "google/gemma-4-26b-a4b-it:free",
         "openrouter/free",
     ),
-    "OpenRouter Free Router": (
+    "🔀 OpenRouter Free Router": (
         "openrouter/free",
-        "google/gemma-4-31b-it:free",
         "google/gemma-4-26b-a4b-it:free",
-    ),
-    "Mistral Small 3.2 24B (Paid / Low-Cost)": (
-        "mistralai/mistral-small-3.2-24b-instruct",
-        "mistralai/mistral-5-nano",
-        "mistralai/mistral-nemo",
-    ),
-    "Mistral 5 Nano (Paid / Ultra-Low-Cost)": (
-        "mistralai/mistral-5-nano",
-        "mistralai/mistral-small-3.2-24b-instruct",
-        "mistralai/mistral-nemo",
+        "nvidia/nemotron-3.5-lightning:free",
     ),
 }
 
@@ -162,7 +166,7 @@ def resolve_openrouter_config(
     override_base_url: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> OpenRouterConfig:
-    """Resolve OpenRouter API settings from UI overrides, Streamlit secrets, or env vars."""
+    """Resolve OpenRouter API settings from Streamlit secrets or environment variables."""
     env_map = env if env is not None else os.environ
 
     openai_sec: Mapping[str, Any] = {}
@@ -205,11 +209,12 @@ def resolve_openrouter_config(
 
 
 def create_openrouter_client(api_key: str, base_url: str = DEFAULT_BASE_URL) -> OpenAI:
-    """Create an OpenAI SDK client configured for OpenRouter."""
+    """Create an OpenAI SDK client with fast failover (no SDK backoff retries on 429)."""
     return OpenAI(
         base_url=base_url,
         api_key=api_key,
-        timeout=60.0,
+        timeout=20.0,
+        max_retries=0,
         default_headers={
             "HTTP-Referer": APP_REFERER,
             "X-Title": APP_TITLE,
@@ -218,7 +223,7 @@ def create_openrouter_client(api_key: str, base_url: str = DEFAULT_BASE_URL) -> 
 
 
 def get_candidate_models(
-    preset_name: str = "Auto (Free + Mistral Fallback)",
+    preset_name: str = DEFAULT_MODEL_PRESET,
     configured_model: str | None = None,
     custom_model: str | None = None,
     require_vision: bool = False,
@@ -229,14 +234,20 @@ def get_candidate_models(
     if custom_model and custom_model.strip():
         candidates.append(custom_model.strip())
 
-    if configured_model and configured_model.strip() and configured_model.strip() not in RETIRED_MODELS:
+    # Put user's explicit UI preset first; only use secrets model if using Smart Auto
+    if (
+        preset_name == DEFAULT_MODEL_PRESET
+        and configured_model
+        and configured_model.strip()
+        and configured_model.strip() not in RETIRED_MODELS
+    ):
         candidates.append(configured_model.strip())
 
     if require_vision:
         preset_models = MODEL_PRESETS.get(preset_name, DEFAULT_VISION_MODELS)
         for model in preset_models:
-            # nemotron-3.5-lightning:free is text-only; skip it for vision-only fallback
-            if "nemotron-3.5-lightning" in model:
+            # Skip text-only models during vision-only fallback
+            if "nemotron-3.5-lightning" in model or "lfm-3" in model:
                 continue
             candidates.append(model)
         candidates.extend(DEFAULT_VISION_MODELS)
@@ -256,9 +267,9 @@ def get_candidate_models(
 def fetch_live_openrouter_models(
     base_url: str = DEFAULT_BASE_URL,
     require_vision: bool = False,
-    timeout: float = 10.0,
+    timeout: float = 5.0,
 ) -> list[str]:
-    """Query OpenRouter's live /models catalog for available fallback models."""
+    """Query OpenRouter's live /models catalog for fast available fallback models."""
     try:
         resp = requests.get(f"{base_url.rstrip('/')}/models", timeout=timeout)
         if resp.status_code != 200:
@@ -284,8 +295,8 @@ def fetch_live_openrouter_models(
             continue
 
         lower_id = model_id.lower()
-        # Exclude specialized non-chat/music/toolcall-only endpoints from general copywriting
-        if any(skip in lower_id for skip in ("lyria", "scaledown", "embed", "guard", "tts", "whisper")):
+        # Exclude specialized non-chat/music/toolcall/ultra-heavy slow models
+        if any(skip in lower_id for skip in ("lyria", "scaledown", "embed", "guard", "tts", "whisper", "550b")):
             continue
 
         if model_id == "openrouter/free" or model_id.endswith(":free"):
@@ -301,13 +312,24 @@ def fetch_live_openrouter_models(
 
     mistral_paid_candidates.sort(key=lambda item: item[0])
 
-    preferred_prefixes = ("openrouter/free", "google/gemma", "meta-llama/", "mistralai/", "qwen/", "nvidia/nemotron")
-    free_candidates.sort(
-        key=lambda mid: (
-            0 if mid.startswith(preferred_prefixes) else 1,
-            mid,
-        )
+    fast_prefixes = (
+        "google/gemma-4-26b",
+        "nvidia/nemotron-3.5-lightning",
+        "liquid/lfm",
+        "openrouter/free",
+        "google/gemma-4",
+        "meta-llama/",
+        "mistralai/",
+        "qwen/",
     )
+
+    def _speed_rank(mid: str) -> tuple[int, str]:
+        for idx, pref in enumerate(fast_prefixes):
+            if mid.startswith(pref):
+                return idx, mid
+        return len(fast_prefixes), mid
+
+    free_candidates.sort(key=_speed_rank)
     return free_candidates + [mid for _, mid in mistral_paid_candidates]
 
 
@@ -334,20 +356,29 @@ def generate_ai_content(
     messages: Sequence[dict[str, Any]],
     candidate_models: Sequence[str],
     require_vision: bool = False,
-    max_tokens: int = 2048,
+    max_tokens: int = 1024,
     temperature: float = 0.7,
     base_url: str = DEFAULT_BASE_URL,
     allow_dynamic_fallback: bool = True,
 ) -> tuple[str, str]:
     """Generate completion text using an ordered fallback list of OpenRouter models.
 
-    Returns ``(text, model_used)`` on success.
-    Raises ``OpenRouterAuthError`` immediately on 401 authentication failures,
-    or ``RuntimeError`` with diagnostics if all candidates fail.
+    Requests low-latency mode (``reasoning.effort = "none"``) so thinking models
+    do not spend 30-50s on hidden chain-of-thought tokens, retrying once without
+    that flag if a model mandates reasoning.
     """
     errors: list[str] = []
     tried: set[str] = set()
     paid_blocked_for_credits = False
+
+    def _call_once(model_id: str, extra_body: dict[str, Any]) -> Any:
+        return client.chat.completions.create(
+            model=model_id,
+            messages=list(messages),
+            max_tokens=max_tokens,
+            temperature=temperature,
+            extra_body=extra_body,
+        )
 
     def _try_model(model_id: str) -> str | None:
         nonlocal paid_blocked_for_credits
@@ -359,13 +390,15 @@ def generate_ai_content(
 
         tried.add(model_id)
         try:
-            response = client.chat.completions.create(
-                model=model_id,
-                messages=list(messages),
-                max_tokens=max_tokens,
-                temperature=temperature,
-                extra_body={},
-            )
+            try:
+                response = _call_once(model_id, {"reasoning": {"effort": "none", "exclude": True}})
+            except BadRequestError as bad_exc:
+                # Some reasoning-only models reject effort="none"; retry with minimal/default reasoning
+                if "reasoning" in str(bad_exc).lower():
+                    response = _call_once(model_id, {"reasoning": {"exclude": True}})
+                else:
+                    raise
+
             text = _extract_message_text(response)
             if not text:
                 errors.append(f"{model_id}: returned empty content")
@@ -374,8 +407,7 @@ def generate_ai_content(
         except AuthenticationError as exc:
             raise OpenRouterAuthError(
                 "OpenRouter rejected the API key (401 Authentication Error). "
-                "Please provide a valid OpenRouter API key in Streamlit Secrets, "
-                ".streamlit/secrets.toml, or the sidebar API Settings."
+                "Please verify OPENROUTER_API_KEY in Streamlit Secrets or .streamlit/secrets.toml."
             ) from exc
         except APIStatusError as exc:
             status = getattr(exc, "status_code", None)
@@ -419,7 +451,7 @@ def generate_ai_content(
             attempts += 1
             if result is not None:
                 return result, model_id
-            if attempts >= 4:
+            if attempts >= 3:
                 break
 
     joined_errors = "\n- ".join(errors) if errors else "No eligible models were available."
@@ -444,7 +476,7 @@ def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
         return "".join(page.get_text() for page in doc)
 
 
-def render_pdf_to_images(pdf_bytes: bytes, zoom: float = 3.0, max_pages: int = 10) -> list[bytes]:
+def render_pdf_to_images(pdf_bytes: bytes, zoom: float = 2.0, max_pages: int = 10) -> list[bytes]:
     """Render PDF pages into PNG bytes up to ``max_pages``."""
     images: list[bytes] = []
     matrix = fitz.Matrix(zoom, zoom)

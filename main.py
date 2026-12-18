@@ -10,6 +10,7 @@ from PIL import Image, ImageEnhance, ImageFilter
 from streamlit_lottie import st_lottie
 
 from services import (
+    DEFAULT_MODEL_PRESET,
     MODEL_PRESETS,
     OpenRouterAuthError,
     build_linkedin_share_url,
@@ -296,10 +297,7 @@ def get_active_config():
             except Exception:
                 secrets_obj = None
 
-    return resolve_openrouter_config(
-        secrets=secrets_obj,
-        override_api_key=st.session_state.get("custom_api_key"),
-    )
+    return resolve_openrouter_config(secrets=secrets_obj)
 
 
 def render_sidebar() -> None:
@@ -323,37 +321,21 @@ def render_sidebar() -> None:
         st.warning("⚠ Failed to load animation.")
 
     config = get_active_config()
-    with st.expander("⚙️ AI Model & API Settings", expanded=not config.is_valid):
-        preset_options = list(MODEL_PRESETS.keys()) + ["Custom Model ID"]
-        selected_preset = st.selectbox(
-            "AI Model Mode",
-            options=preset_options,
+    with st.expander("🤖 AI Model Selection", expanded=not config.is_valid):
+        st.selectbox(
+            "Select AI Model",
+            options=list(MODEL_PRESETS.keys()),
             index=0,
             key="model_preset_choice",
-            help="Auto uses reliable free models first and falls back automatically if a model is rate-limited or retired.",
+            help="Smart Auto picks the fastest reliable model first and falls back automatically if rate-limited.",
         )
-        if selected_preset == "Custom Model ID":
-            st.text_input(
-                "Custom OpenRouter Model ID",
-                key="custom_model_id",
-                placeholder="e.g. mistralai/mistral-small-3.2-24b-instruct",
-            )
 
         if not config.is_valid:
-            st.warning("Add a valid OpenRouter API key below (or in Streamlit Secrets / `.streamlit/secrets.toml`).")
-
-        st.text_input(
-            "Override OpenRouter API Key (optional)",
-            type="password",
-            key="custom_api_key",
-            placeholder="sk-or-v1-...",
-            help="Used only for this browser session; overrides .streamlit/secrets.toml if set.",
-        )
+            st.warning("OpenRouter API key not configured. Add `api_key` under `[openai]` in Streamlit Secrets.")
 
     settings_sig = (
-        get_active_config().api_key,
+        config.api_key,
         st.session_state.get("model_preset_choice"),
-        st.session_state.get("custom_model_id", ""),
     )
     if st.session_state.get("last_settings_sig") != settings_sig:
         st.session_state.last_settings_sig = settings_sig
@@ -696,22 +678,20 @@ st.markdown(
 def run_ai_generation(
     messages: list[dict],
     require_vision: bool = False,
-    max_tokens: int = 2048,
+    max_tokens: int = 1024,
 ) -> tuple[str, str]:
-    """Execute AI generation using resolved config, sidebar preset, and resilient fallback."""
+    """Execute AI generation using resolved config, selected model preset, and fast fallback."""
     config = get_active_config()
     if not config.is_valid:
         raise OpenRouterAuthError(
             "OpenRouter API key is missing or still set to a placeholder. "
-            "Add your key in the sidebar under '⚙️ AI Model & API Settings', "
-            "in `.streamlit/secrets.toml`, or in Streamlit Cloud Secrets."
+            "Configure `[openai] api_key` in `.streamlit/secrets.toml` or Streamlit Cloud Secrets."
         )
 
     client = get_cached_client(config.api_key, config.base_url)
     candidates = get_candidate_models(
-        preset_name=st.session_state.get("model_preset_choice", "Auto (Free + Mistral Fallback)"),
+        preset_name=st.session_state.get("model_preset_choice", DEFAULT_MODEL_PRESET),
         configured_model=config.configured_model,
-        custom_model=st.session_state.get("custom_model_id"),
         require_vision=require_vision,
     )
     return generate_ai_content(
@@ -802,107 +782,117 @@ else:
 
                 original_name = pathlib.Path(pdf_file.name).stem
                 base64_images: list[str] = []
+                rendered_cards: list[tuple[bytes, str]] = []
                 extracted_text = ""
                 has_text = False
                 has_images = False
 
                 try:
                     if needs_generation:
-                        render_loading_button(loading_slot, "Processing PDF certificate...")
+                        render_loading_button(loading_slot, "Generating LinkedIn Post...")
 
+                    extracted_text = extract_text_from_pdf(pdf_content)
+                    has_text = bool(extracted_text.strip())
+
+                    base_instructions = (
+                        "You are a LinkedIn content expert. Given a certificate's content, write a detailed, "
+                        "friendly, and professional LinkedIn post that includes: 1) A catchy title, "
+                        "2) A celebratory statement, 3) 3–5 sentences on what was learned, "
+                        "4) A ✅ bullet list of 4–6 key topics or skills, 5) A motivational paragraph, "
+                        "6) A thank-you message, 7) 📜 Certification date (if visible), "
+                        "8) 🔗 Credential verification (if available), 9) A closing CTA, "
+                        "10) 6–10 hashtags with 15–20 emojis throughout. Also add an inspiring learning quote. "
+                        "Do not include any pre-text like 'Here is your post'."
+                    )
+
+                    # Fast path for digital PDFs: call AI immediately before image enhancement
+                    if has_text and needs_generation:
+                        st.session_state.market_score = cached_certification_score(extracted_text)
+                        try:
+                            prompt_text = extracted_text[:3000]
+                            messages = [
+                                {"role": "user", "content": f"{base_instructions}\n\n{prompt_text}"}
+                            ]
+                            post_text, model_used = run_ai_generation(
+                                messages=messages,
+                                require_vision=False,
+                                max_tokens=1024,
+                            )
+                            st.session_state.linkedin_post = post_text
+                            st.session_state.linkedin_model = model_used
+                            st.session_state.last_used_model = model_used
+                        except Exception as exc:
+                            st.session_state.linkedin_error = str(exc)
+                            st.session_state.linkedin_post = ""
+                    elif has_text:
+                        st.session_state.market_score = cached_certification_score(extracted_text)
+
+                    # Render certificate HD preview & download button
                     images = convert_pdf_to_images(pdf_content)
+                    rendered_cards: list[tuple[bytes, str]] = []
                     if images:
                         for i, img_data in enumerate(images):
                             try:
                                 img = Image.open(BytesIO(img_data))
                                 img = img.filter(ImageFilter.SHARPEN)
-                                img = ImageEnhance.Contrast(img).enhance(1.3)
-                                img_resized = img.copy()
-                                img_resized.thumbnail((2048, 2048))
-                                png_bytes = pil_to_png_bytes(img_resized)
+                                img = ImageEnhance.Contrast(img).enhance(1.25)
+                                img.thumbnail((1600, 1600))
+                                png_bytes = pil_to_png_bytes(img)
                                 img_name = f"{original_name}.png" if len(images) == 1 else f"{original_name}_page_{i + 1}.png"
-
-                                _, col_center, _ = st.columns([1, 2, 1])
-                                with col_center:
-                                    st.image(png_bytes, use_container_width=True)
-                                    st.download_button(
-                                        label=f"⬇ Download {img_name}",
-                                        data=png_bytes,
-                                        file_name=img_name,
-                                        mime="image/png",
-                                        key=f"download_cert_img_{i}_{file_digest[:8]}",
-                                        use_container_width=True,
-                                    )
-
+                                rendered_cards.append((png_bytes, img_name))
                                 base64_images.append(base64.b64encode(png_bytes).decode())
                             except Exception as exc:
                                 st.error(f"Error processing image {i + 1}: {exc}")
 
-                    extracted_text = extract_text_from_pdf(pdf_content)
-                    has_text = bool(extracted_text.strip())
                     has_images = bool(base64_images)
 
-                    if has_text or has_images:
-                        if has_text:
-                            st.session_state.market_score = cached_certification_score(extracted_text)
-
-                        if needs_generation:
-                            render_loading_button(loading_slot, "Generating LinkedIn Post...")
-                            try:
-                                base_instructions = (
-                                    "You are a LinkedIn content expert. Given a certificate's content, write a detailed, "
-                                    "friendly, and professional LinkedIn post that includes: 1) A catchy title, "
-                                    "2) A celebratory statement, 3) 3–5 sentences on what was learned, "
-                                    "4) A ✅ bullet list of 4–6 key topics or skills, 5) A motivational paragraph, "
-                                    "6) A thank-you message, 7) 📜 Certification date (if visible), "
-                                    "8) 🔗 Credential verification (if available), 9) A closing CTA, "
-                                    "10) 6–10 hashtags with 15–20 emojis throughout. Also add an inspiring learning quote. "
-                                    "Do not include any pre-text like 'Here is your post'."
-                                )
-
-                                if has_text:
-                                    prompt_text = extracted_text[:3000]
-                                    messages = [
-                                        {"role": "user", "content": f"{base_instructions}\n\n{prompt_text}"}
-                                    ]
-                                    post_text, model_used = run_ai_generation(
-                                        messages=messages,
-                                        require_vision=False,
-                                        max_tokens=2048,
-                                    )
-                                else:
-                                    messages = [
+                    # Vision fallback only for scanned / image-only PDFs without embedded text
+                    if not has_text and has_images and needs_generation:
+                        try:
+                            messages = [
+                                {
+                                    "role": "user",
+                                    "content": [
                                         {
-                                            "role": "user",
-                                            "content": [
-                                                {
-                                                    "type": "text",
-                                                    "text": f"{base_instructions}\n\nRead the details directly from this certificate image.",
-                                                },
-                                                {
-                                                    "type": "image_url",
-                                                    "image_url": {
-                                                        "url": f"data:image/png;base64,{base64_images[0]}"
-                                                    },
-                                                },
-                                            ],
-                                        }
-                                    ]
-                                    post_text, model_used = run_ai_generation(
-                                        messages=messages,
-                                        require_vision=True,
-                                        max_tokens=2048,
-                                    )
-                                    st.session_state.market_score = cached_certification_score(post_text)
-
-                                st.session_state.linkedin_post = post_text
-                                st.session_state.linkedin_model = model_used
-                                st.session_state.last_used_model = model_used
-                            except Exception as exc:
-                                st.session_state.linkedin_error = str(exc)
-                                st.session_state.linkedin_post = ""
+                                            "type": "text",
+                                            "text": f"{base_instructions}\n\nRead the details directly from this certificate image.",
+                                        },
+                                        {
+                                            "type": "image_url",
+                                            "image_url": {
+                                                "url": f"data:image/png;base64,{base64_images[0]}"
+                                            },
+                                        },
+                                    ],
+                                }
+                            ]
+                            post_text, model_used = run_ai_generation(
+                                messages=messages,
+                                require_vision=True,
+                                max_tokens=1024,
+                            )
+                            st.session_state.market_score = cached_certification_score(post_text)
+                            st.session_state.linkedin_post = post_text
+                            st.session_state.linkedin_model = model_used
+                            st.session_state.last_used_model = model_used
+                        except Exception as exc:
+                            st.session_state.linkedin_error = str(exc)
+                            st.session_state.linkedin_post = ""
                 finally:
                     loading_slot.empty()
+
+                for i, (png_bytes, img_name) in enumerate(rendered_cards):
+                    _, col_center, _ = st.columns([1, 2, 1])
+                    with col_center:
+                        st.image(png_bytes, use_container_width=True)
+                        st.download_button(
+                            label=f"⬇ Download {img_name}",
+                            data=png_bytes,
+                            file_name=img_name,
+                            mime="image/png",
+                            key=f"download_cert_img_{i}_{file_digest[:8]}",
+                            use_container_width=True,
+                        )
 
                 if has_text or has_images:
                     _, regen_col, _ = st.columns([2, 2.4, 2])
@@ -1038,7 +1028,7 @@ else:
                             readme_text, model_used = run_ai_generation(
                                 messages=[{"role": "user", "content": prompt}],
                                 require_vision=False,
-                                max_tokens=4096,
+                                max_tokens=2048,
                             )
                             st.session_state.readme_text = readme_text
                             st.session_state.readme_model = model_used
