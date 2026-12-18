@@ -217,6 +217,45 @@ class TestStreamlitAppSmoke(unittest.TestCase):
         self.assertEqual(len(at.exception), 0, f"Unexpected exceptions on GitHub page: {at.exception}")
         self.assertEqual(at.session_state["page"], "GitHub Read Me")
 
+        # Verify centered button CSS and loading button styles exist
+        html_blobs = "\n".join(m.value for m in at.markdown)
+        self.assertIn("certipost-loading-btn", html_blobs)
+        self.assertIn("justify-content: center", html_blobs)
+
+    def test_github_upload_flow_and_buttons(self):
+        at = AppTest.from_file(str(APP_ROOT / "main.py"), default_timeout=15)
+        at.run()
+        github_btns = [b for b in at.button if "GitHub ReadMe" in b.label]
+        github_btns[0].click().run()
+
+        with patch(
+            "services.generate_ai_content",
+            return_value=("# My Sample README\n\nGenerated cleanly.", "google/gemma-4-31b-it:free"),
+        ):
+            at.session_state["custom_api_key"] = "sk-or-test-key-123456"
+            # Simulate already decoded/generated state or verify UI action buttons render cleanly
+            at.session_state["last_github_digest"] = "abc12345"
+            at.session_state["readme_text"] = "# Sample Project\n\nOverview text"
+            at.session_state["readme_model"] = "google/gemma-4-31b-it:free"
+            at.run()
+            self.assertEqual(len(at.exception), 0)
+
+    def test_loading_button_helper_escapes_html(self):
+        import main as app_main
+
+        captured = []
+
+        class DummyPlaceholder:
+            def markdown(self, body, unsafe_allow_html=False):
+                captured.append((body, unsafe_allow_html))
+
+        app_main.render_loading_button(DummyPlaceholder(), "Generating <README>...")
+        self.assertEqual(len(captured), 1)
+        body, unsafe = captured[0]
+        self.assertTrue(unsafe)
+        self.assertIn("certipost-loading-btn", body)
+        self.assertIn("Generating &lt;README&gt;...", body)
+
 
 if __name__ == "__main__":
     unittest.main()
